@@ -63,6 +63,7 @@ using namespace std;
 #include "debug_inc.h"
 #include "debug_config.h"
 #include "debug_user_callbacks.h"	// user-editable compiled-in RUNC callbacks (see that file)
+#include "DebugUserCallback.h"		// class-based RUNC callbacks and their registry
 #include "../cpu/lazyflags.h"
 #include "control.h"
 
@@ -681,7 +682,6 @@ public:
 	void					SetValue		(uint8_t value)				{ ahValue = value; };
 	void					SetOther		(uint8_t other)				{ alValue = other; };
 	void					SetScriptFile	(const std::string& f)		{ scriptFile = f; };
-	void					SetCallbackArgs	(const std::vector<std::string>& a)	{ callbackArgs = a; };
 
 	bool					IsActive		(void)						{ return active; };
 	void					Activate		(bool _active);
@@ -695,14 +695,14 @@ public:
 	uint16_t					GetValue		(void)						{ return ahValue; };
 	uint16_t					GetOther		(void)						{ return alValue; };
 	const std::string&		GetScriptFile	(void)						{ return scriptFile; };
-	const std::vector<std::string>&	GetCallbackArgs	(void)				{ return callbackArgs; };
+	DebugUserCallback*		GetCallbackObject(void)				{ return callbackObject.get(); };
 
 	// statics
 	static CBreakpoint*		AddBreakpoint		(uint16_t seg, uint32_t off, bool once);
 	static CBreakpoint*		AddIntBreakpoint	(uint8_t intNum, uint16_t ah, uint16_t al, bool once);
 	static CBreakpoint*		AddMemBreakpoint	(uint16_t seg, uint32_t off);
 	static CBreakpoint*		AddScriptPoint		(uint16_t seg, uint32_t off, const std::string& file);
-	static CBreakpoint*		AddNativePoint		(uint16_t seg, uint32_t off, const std::string& callbackName, const std::vector<std::string>& args);
+	static CBreakpoint*		AddNativePoint		(uint16_t seg, uint32_t off, std::unique_ptr<DebugUserCallback> callbackObject);
 	static bool				RunScriptPoints		(uint16_t seg, uint32_t off);
 	static std::string		AssetDir			(void);
 	static std::string		ScriptDir			(void);
@@ -738,8 +738,8 @@ private:
 	uint16_t		alValue;
 	// Script: path of the command file, relative to ~/dosbox-x-commands/
 	std::string	scriptFile;
-	// Native: extra arguments passed to the compiled-in callback
-	std::vector<std::string>	callbackArgs;
+	// Native: callback object whose execute() is called on every hit
+	std::unique_ptr<DebugUserCallback>	callbackObject;
 	// Shared
 	bool		active;
 	bool		once;
@@ -853,15 +853,6 @@ std::string CBreakpoint::BreakpointListDir(void)
 
 #ifdef C_HEAVY_DEBUG
 // ---- Compiled-in breakpoint callbacks (the RUNC command) -------------------------------
-// Registry of named C++ functions that can be bound to an instruction address. Names are
-// matched case-insensitively (stored upper-cased, because the command parser upper-cases
-// its input). See debug_user_callbacks.cpp for where user callbacks are registered.
-static std::map<std::string, DEBUG_CallbackDefinition>& DebugCallbacks(void)
-{
-	static std::map<std::string, DEBUG_CallbackDefinition> registry;
-	return registry;
-}
-
 static std::string DebugUpper(const std::string& s)
 {
 	std::string r(s);
@@ -869,18 +860,28 @@ static std::string DebugUpper(const std::string& s)
 	return r;
 }
 
-void DEBUG_RegisterCallback(const char* name, DEBUG_ScriptCallback fn, const char* description,
-	ScriptCallbackArgumentPreparer argumentPreparer)
+// Registry of callback classes: name -> factory creating a fresh DebugUserCallback instance.
+// Names are matched case-insensitively (stored upper-cased, because the command parser
+// upper-cases its input). See debug_user_callbacks.cpp for where callbacks are registered.
+static std::map<std::string, DEBUG_CallbackClassDefinition>& DebugCallbackClasses(void)
 {
-	if (name && fn) {
-		DebugCallbacks()[DebugUpper(name)] = {fn, description, argumentPreparer};
+	static std::map<std::string, DEBUG_CallbackClassDefinition> registry;
+	return registry;
+}
+
+void DEBUG_RegisterCallbackFactory(const char* name, const char* description, DebugUserCallbackFactory factory)
+{
+	if (name && factory) {
+		DebugCallbackClasses()[DebugUpper(name)] = {std::move(factory), description ? description : ""};
 	}
 }
 
-static DEBUG_CallbackDefinition* DebugFindCallback(const std::string& nameUpper)
+Result<std::unique_ptr<DebugUserCallback>> DEBUG_CreateCallbackObject(const std::string& name)
 {
-	auto it = DebugCallbacks().find(nameUpper);
-	return (it == DebugCallbacks().end()) ? nullptr : &it->second;
+	auto it = DebugCallbackClasses().find(DebugUpper(name));
+	if (it == DebugCallbackClasses().end()) return Result<std::unique_ptr<DebugUserCallback>> {false, nullptr};
+
+	return Result<std::unique_ptr<DebugUserCallback>> {true, it->second.factory()};
 }
 
 // Set by DEBUG_RequestBreak() while a callback runs; RunScriptPoints reports it.
@@ -889,13 +890,6 @@ static bool debugCallbackRequestedBreak = false;
 void DEBUG_RequestBreak(void)
 {
 	debugCallbackRequestedBreak = true;
-}
-
-static std::string DebugCallbackNames(void)
-{
-	std::string out;
-	for (auto& kv : DebugCallbacks()) { if (!out.empty()) out += ", "; out += kv.first; }
-	return out.empty() ? "(none)" : out;
 }
 
 CBreakpoint* CBreakpoint::AddScriptPoint(uint16_t seg, uint32_t off, const std::string& file)
@@ -910,14 +904,13 @@ CBreakpoint* CBreakpoint::AddScriptPoint(uint16_t seg, uint32_t off, const std::
 	return bp;
 }
 
-CBreakpoint* CBreakpoint::AddNativePoint(uint16_t seg, uint32_t off, const std::string& callbackName, const std::vector<std::string>& args)
+CBreakpoint* CBreakpoint::AddNativePoint(uint16_t seg, uint32_t off, std::unique_ptr<DebugUserCallback> callbackObject)
 {
 	CBreakpoint* bp = new CBreakpoint();
 	bp->SetAddress		(seg,off);
 	bp->SetType			(BKPNT_NATIVE);
 	bp->SetOnce			(false);
-	bp->SetScriptFile	(callbackName);	// re-use the script-file field to hold the callback name
-	bp->SetCallbackArgs	(args);
+	bp->callbackObject	= std::move(callbackObject);
 	bp->Activate		(true);
 	BPoints.push_front	(bp);
 	return bp;
@@ -928,7 +921,7 @@ CBreakpoint* CBreakpoint::AddNativePoint(uint16_t seg, uint32_t off, const std::
 //   BKPNT_SCRIPT  - (re-)read a command file from disk and run each line as a debugger
 //                   command. The file is read fresh on every hit, so edits take effect
 //                   without restarting dosbox-x.
-//   BKPNT_NATIVE  - call a compiled-in C++ callback (registered via DEBUG_RegisterCallback).
+//   BKPNT_NATIVE  - call execute() on the breakpoint's DebugUserCallback object.
 // Returns true if a callback asked to stop in the debugger (DEBUG_RequestBreak).
 bool CBreakpoint::RunScriptPoints(uint16_t seg, uint32_t off)
 {
@@ -938,21 +931,19 @@ bool CBreakpoint::RunScriptPoints(uint16_t seg, uint32_t off)
 
 	// Collect actions first, so a command/callback that edits the breakpoint list
 	// (e.g. BPDEL) cannot invalidate the iterator while we run it.
-	struct Pending { EBreakpoint type; std::string payload; std::vector<std::string> args; };
+	struct Pending { EBreakpoint type; std::string payload; DebugUserCallback* object; };
 	std::list<Pending> pending;
 	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
 		CBreakpoint* bp = (*i);
 		if (!bp->IsActive() || bp->GetLocation() != addr) continue;
 		if (bp->GetType() == BKPNT_SCRIPT || bp->GetType() == BKPNT_NATIVE)
-			pending.push_back({ bp->GetType(), bp->GetScriptFile(), bp->GetCallbackArgs() });
+			pending.push_back({ bp->GetType(), bp->GetScriptFile(), bp->GetCallbackObject() });
 	}
 
 	debugCallbackRequestedBreak = false;
 	for (auto& p : pending) {
 		if (p.type == BKPNT_NATIVE) {
-			DEBUG_CallbackDefinition *cb  = DebugFindCallback(p.payload);
-			DEBUG_ScriptCallback fn = cb->fn;
-			if (fn) fn(seg, off, p.args);	// missing callback: silently skip (rejected at creation time)
+			p.object->execute();
 			continue;
 		}
 
@@ -1050,7 +1041,7 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 					if (desc.GetLimit()==0) return false;
 				}
 
-				Bitu address; 
+				Bitu address;
 				if (bp->GetType()==BKPNT_MEMORY_LINEAR) address = bp->GetOffset();
 				else address = (Bitu)GetAddress(bp->GetSegment(),bp->GetOffset());
 				uint8_t value=0;
@@ -1242,9 +1233,7 @@ void CBreakpoint::ShowList(void)
 		} else if (bp->GetType()==BKPNT_SCRIPT ) {
 			DEBUG_ShowMsg("%02X. RUNAT %04X:%04X -> %s\n",nr,bp->GetSegment(),bp->GetOffset(),bp->GetScriptFile().c_str());
 		} else if (bp->GetType()==BKPNT_NATIVE ) {
-			std::string args;
-			for (auto& a : bp->GetCallbackArgs()) { if (!args.empty()) args += ", "; args += a; }
-			DEBUG_ShowMsg("%02X. RUNC %04X:%04X -> %s(%s)\n",nr,bp->GetSegment(),bp->GetOffset(),bp->GetScriptFile().c_str(),args.c_str());
+			DEBUG_ShowMsg("%02X. RUNC %04X:%04X\n",nr,bp->GetSegment(),bp->GetOffset());
 		}
 		nr++;
 	}
@@ -1294,7 +1283,7 @@ static bool StepOver()
 		DrawCode();
 		mainMenu.get_item("mapper_debugger").check(false).refresh_item(mainMenu);
 		return true;
-	} 
+	}
 	return false;
 }
 
@@ -1465,7 +1454,7 @@ static void DrawData(void) {
 	uint64_t address;
 	int w,h,y;
 
-	/* Data win */	
+	/* Data win */
 	getmaxyx(dbg.win_data,h,w);
 
 	if ((paging.enabled || cpu.pmode) && dbg.data_view != DBGBlock::DATV_PHYSICAL) h--;
@@ -1584,7 +1573,7 @@ void DrawRegistersUpdateOld(void) {
 	oldsegs[gs].val=SegValue(gs);
 	oldsegs[ss].val=SegValue(ss);
 	oldsegs[cs].val=SegValue(cs);
-	
+
 	oldfpu = fpu; /* Slow? */
 
 	/*Individual flags*/
@@ -1619,17 +1608,17 @@ static void DrawRegisters(void) {
 	SetColor(SegValue(gs)!=oldsegs[gs].val);mvwprintw (dbg.win_reg,0,61,"%04X",SegValue(gs));
 	SetColor(SegValue(ss)!=oldsegs[ss].val);mvwprintw (dbg.win_reg,0,71,"%04X",SegValue(ss));
 	SetColor(SegValue(cs)!=oldsegs[cs].val);mvwprintw (dbg.win_reg,1,31,"%04X",SegValue(cs));
-	
+
 	char x87buf[12] = {};
 	SetColor(F80TestUpdate(FPU_StackIndex(0)));mvwprintw (dbg.win_reg,4,4,"%s", F80ToString(FPU_StackIndex(0), x87buf));
 	SetColor(F80TestUpdate(FPU_StackIndex(4)));mvwprintw (dbg.win_reg,5,4,"%s", F80ToString(FPU_StackIndex(4), x87buf));
-	
+
 	SetColor(F80TestUpdate(FPU_StackIndex(1)));mvwprintw (dbg.win_reg,4,18,"%s", F80ToString(FPU_StackIndex(1), x87buf));
 	SetColor(F80TestUpdate(FPU_StackIndex(5)));mvwprintw (dbg.win_reg,5,18,"%s", F80ToString(FPU_StackIndex(5), x87buf));
-	
+
 	SetColor(F80TestUpdate(FPU_StackIndex(2)));mvwprintw (dbg.win_reg,4,32,"%s", F80ToString(FPU_StackIndex(2), x87buf));
 	SetColor(F80TestUpdate(FPU_StackIndex(6)));mvwprintw (dbg.win_reg,5,32,"%s", F80ToString(FPU_StackIndex(6), x87buf));
-	
+
 	SetColor(F80TestUpdate(FPU_StackIndex(3)));mvwprintw (dbg.win_reg,4,46,"%s", F80ToString(FPU_StackIndex(3), x87buf));
 	SetColor(F80TestUpdate(FPU_StackIndex(7)));mvwprintw (dbg.win_reg,5,46,"%s", F80ToString(FPU_StackIndex(7), x87buf));
 
@@ -1746,7 +1735,7 @@ static void DrawInput(void) {
         wclrtoeol(dbg.win_inp); // not correct in pdcurses if full line
         if (*curPtr) {
             mvwchgat(dbg.win_inp,0,(int)(curPtr-dispPtr+4),1,A_REVERSE,(PAIR_BLACK_GREY),NULL);
-        } 
+        }
     }
 
     wattrset(dbg.win_inp,0);
@@ -1822,7 +1811,7 @@ static void DrawCode(void) {
 		mvwprintw(dbg.win_code,i,0,"%04X:%08X ",codeViewData.useCS,disEIP);
 
 		if (drawsize>10) { toolarge = true; drawsize = 9; }
- 
+
         if (start != mem_no_address) {
             for (Bitu c=0;c<drawsize;c++) {
                 uint8_t value;
@@ -2398,12 +2387,12 @@ void createBreakpointFromSegOfs(uint16_t seg, uint32_t ofs) {
 	DEBUG_ShowMsg("DEBUG: Set breakpoint at %04X:%04X\n",seg,ofs);
 }
 
-static void transformToUpper(std::string &string) {
+void transformToUpper(std::string &string) {
 	std::transform(string.begin(), string.end(), string.begin(),
 	               [](const unsigned char c) { return std::toupper(c); });
 }
 
-static void transformToLower(std::string &str) {
+void transformToLower(std::string &str) {
 	std::transform(str.begin(), str.end(), str.begin(),
 	               [](const unsigned char c) { return std::tolower(c); });
 }
@@ -2417,6 +2406,7 @@ bool ParseCommand(char* str) {
 	found = trim(found);
 	string s_found(found);
 	istringstream stream(s_found);
+	istringstream originalStream(str);
 	string command;
 	stream >> command;
 	string::size_type next = s_found.find_first_not_of(' ',command.size());
@@ -3006,7 +2996,7 @@ bool ParseCommand(char* str) {
         DEBUG_ShowMsg("%s",cpptmp.c_str());
         return true;
     }
-	
+
 	if (command == "ADDLOG") {
 		if(found && *found)	DEBUG_ShowMsg("NOTICE: %s\n",found);
 		return true;
@@ -3293,46 +3283,17 @@ bool ParseCommand(char* str) {
 	}
 
 	if (command == "RUNC") { // Run a compiled-in callback whenever an instruction is executed
-		string componentName, offsetString, callbackName;
+		std::string componentName, offsetString, callbackName;
 
-		std::istringstream commandLineStream(found);
-		if (!(commandLineStream >> componentName >> offsetString >> callbackName)) {
+		if (!(stream >> componentName >> offsetString >> callbackName)) {
 			DEBUG_ShowMsg("DEBUG: RUNC <componentName> <offset> <callbackName> [args...]\n");
 			return true;
 		}
 
-		DEBUG_CallbackDefinition *callbackDefinition = DebugFindCallback(callbackName);
-		// Callbacks are compiled in and registered at startup: if the name is unknown now,
-		// it will never appear, so reject instead of creating a breakpoint that never fires.
-		if (!callbackDefinition) {
-			DEBUG_ShowMsg("DEBUG: No compiled callback named '%s'. Known callbacks: %s\n",callbackName.c_str(),DebugCallbackNames().c_str());
-			return true;
-		}
-
-		// Everything after the callback name is handed to the callback on every hit. Take the
-		// arguments from the ORIGINAL (non-upper-cased) input, so they keep their case (e.g.
-		// strings to compare against). Tokens are [RUNC] [component] [offset] [callback] [args...].
-		// std::vector<std::string> callbackArgs;
-		Result<std::vector<std::string> > prepareResult;
-		{
-			std::istringstream originalStream(str);
-			string skip;
-			for (int tok = 0; tok < 4; tok++) originalStream >> skip;
-
-			ScriptCallbackArgumentPreparer prepare = callbackDefinition->argumentPreparer;
-			prepareResult = prepare(originalStream);
-
-			if (!prepareResult.success) {
-				DEBUG_ShowMsg("Invalid arguments for %s\n", callbackName.c_str());
-				return true;
-			}
-		}
-
 		char *end;
 		uint32_t ofs = std::strtoul(offsetString.c_str(), &end, 16);
-
-		if (ofs == 0 && end == offsetString.c_str()) {
-			LOG_MSG("DEBUG: %s is not a hex number\n", offsetString.c_str());
+		if (end == offsetString.c_str()) {
+			DEBUG_ShowMsg("DEBUG: %s is not a hex number\n", offsetString.c_str());
 			return true;
 		}
 
@@ -3341,22 +3302,30 @@ bool ParseCommand(char* str) {
 			return true;
 		}
 
+		auto callbackCreationResult = DEBUG_CreateCallbackObject(callbackName);
+		if (!callbackCreationResult.success) {
+			DEBUG_ShowMsg("DEBUG: No callback named '%s'\n", callbackName.c_str());
+			return true;
+		}
+
+		// Arguments come from the original (non-upper-cased) input:
+		// [RUNC] [component] [offset] [callback] [args...]
+		std::string skip;
+		for (int tok = 0; tok < 4; tok++) originalStream >> skip;
+
+		if (!callbackCreationResult.value->initialize(originalStream)) {
+			return true;
+		}
+
 		uint16_t csValue = SegValue(cs);
-		CBreakpoint::AddNativePoint(csValue, addressCalculationSuccess.value, callbackName, prepareResult.value);
-		string argList;
-		for (auto& a : prepareResult.value) { if (!argList.empty()) argList += ", "; argList += a; }
-		DEBUG_ShowMsg("DEBUG: Set native scriptpoint at %X:%X -> %s(%s)\n", csValue, addressCalculationSuccess.value,
-		              callbackName.c_str(), argList.c_str());
-		DEBUG_ShowMsg("DEBUG: Remove it like any breakpoint with BPDEL (see BPLIST).\n");
+		CBreakpoint::AddNativePoint(csValue, addressCalculationSuccess.value, std::move(callbackCreationResult.value));
+		DEBUG_ShowMsg("DEBUG: Set native scriptpoint at %X:%X -> %s\n", csValue, addressCalculationSuccess.value, callbackName.c_str());
 		return true;
 	}
 
 	if (command == "RUNCLIST") { // List registered compiled-in callbacks
-		std::map<std::string, DEBUG_CallbackDefinition>& callbacks = DebugCallbacks();
-		for (auto &callback: callbacks) {
-			const string &callbackName = callback.first;
-			DEBUG_CallbackDefinition &callbackDefinition = callback.second;
-			DEBUG_ShowMsg("%s: \t %s", callbackName.c_str(), callbackDefinition.description.c_str());
+		for (auto &callback: DebugCallbackClasses()) {
+			DEBUG_ShowMsg("%s: \t %s", callback.first.c_str(), callback.second.description.c_str());
 		}
 
 		return true;

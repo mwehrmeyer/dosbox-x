@@ -60,6 +60,9 @@
 #include "debug.h"
 #include "debug_inc.h"
 #include "debug_user_callbacks.h"
+#include "DebugUserCallback.h"
+#include "callbacks/BreakCharPByComponentOffset.h"
+#include "callbacks/RecordCharPByReg.h"
 
 using namespace std;
 
@@ -304,6 +307,48 @@ static void cb_log_eax_and_state(uint16_t seg, uint32_t off, const vector<string
     dataRecordList32.push_back(DataRecord<uint32_t>{reg_eax, escapedString});
 }
 
+static Result<std::vector<std::string> > prepare_log_reg32_and_state(std::istringstream &argStream) {
+    std::string registerName;
+
+    if (!(argStream >> registerName)) {
+        DEBUG_ShowMsg("Usage: log_reg32_and_state <register>");
+        return Result<std::vector<std::string> >{false, {}};
+    }
+
+    return Result<std::vector<std::string> >{true, {registerName}};
+}
+
+static void cb_log_reg32_and_state(uint16_t seg, uint32_t off, const vector<string>& args) {
+    (void) seg;
+    (void) off;
+
+    std::string componentName;
+    std::string offsetString;
+    std::string registerName;
+
+    char *end;
+    uint32_t offset = std::strtoul(offsetString.c_str(), &end, 16);
+    if (end == offsetString.c_str()) {
+        DEBUG_ShowMsg("RUNC log: %s is not a hex number\n", args[1].c_str());
+        return;
+    }
+
+    uint32_t stringPointer;
+    if (mem_readd_checked((PhysPt) GetAddress(SegValue(ds), offset), &stringPointer)) {
+        DEBUG_ShowMsg("RUNC: Translated %x to %x, but memory is not available", stateStringAddress, reg_esi);
+        return;
+    }
+
+    Result<uint32_t> variableAddressResult = calculateAddressRelativeToComponent(componentName, offsetString, offset);
+    if (!variableAddressResult.success) {
+        return;
+    }
+
+    string escapedString;
+    writeEscapedString(escapedString, stringPointer);
+    dataRecordList32.push_back(DataRecord<uint32_t>{reg_eax, ""});
+}
+
 static void cb_record_dblptr_string_by_reg(uint16_t seg, uint32_t off, const vector<string>& args) {
     (void) seg;
     (void) off;
@@ -499,27 +544,17 @@ static void cb_al_and_some_var(uint16_t /*seg*/, uint32_t /*off*/, const vector<
 }
 
 // --- Registration -----------------------------------------------------------------------
-// Add a DEBUG_RegisterCallback line for every callback you want to expose to RUNC.
+// Add a DEBUG_RegisterCallbackClass line for every callback class you want to expose to RUNC.
 void DEBUG_RegisterUserCallbacks(void) {
-    DEBUG_RegisterCallback("hello", cb_hello, "Add description here", genericArgumentPreparer);
-    DEBUG_RegisterCallback("log_regs", cb_log_regs,
-        "Log the main general-purpose registers each time the instruction is executed.", genericArgumentPreparer);
-    DEBUG_RegisterCallback("al", cb_log_al_and_state,
-        "Records the value of al and the contents of the string that g45AAB8 points to.", genericArgumentPreparer);
-    DEBUG_RegisterCallback("ax", cb_log_ax_and_state,
-        "Records the value of ax and the contents of the string that g45AAB8 points to.", genericArgumentPreparer);
-    DEBUG_RegisterCallback("eax", cb_log_eax_and_state,
-        "Records the value of eax and the contents of the string that g45AAB8 points to.", genericArgumentPreparer);
-    DEBUG_RegisterCallback("record_dblptr_string_by_reg", cb_record_dblptr_string_by_reg,
-        "Records the value of <register> and the contents of the string that <register> points to.", genericArgumentPreparer);
-    DEBUG_RegisterCallback("log_ax_dssi", cb_log_ax_dssi, "God knows", genericArgumentPreparer);
-    DEBUG_RegisterCallback("dump_stack", cb_dump_stack, "God knows", genericArgumentPreparer);
-    DEBUG_RegisterCallback("break_dblptr_str_by_component_offset", cb_break_dblptr_str_by_component_offset,
-        "Breaks debugger if <component>:<offset> contains a pointer to a string matching <needle>",
-        prepare_args_for_break_dblptr_str_by_component_offset);
-    DEBUG_RegisterCallback("break_dblptr_str_by_reg", cb_break_dblptr_str_by_reg,
-        "Breaks debugger if ds:<register> contains a pointer to a string matching <needle>",
-        prepare_args_for_break_dblptr_str_by_reg);
+    // Class-based callbacks: the name maps to a factory that default-constructs the class;
+    // the instance is then configured with initialize(std::istringstream&).
+    /*
+    DEBUG_RegisterCallbackClass<BreakCharPByComponentOffset>("break_dblptr_str_by_component_offset",
+        "Breaks debugger if <component>:<offset> contains a pointer to a string matching <needle>");
+    */
+
+    DEBUG_RegisterCallbackClass<BreakCharPByComponentOffset>();
+    DEBUG_RegisterCallbackClass<RecordCharPByReg>();
 
     // >>> Register your own callbacks here <<<
 }
